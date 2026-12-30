@@ -84,7 +84,7 @@ Fix bugs, etc.
   (ShootTheSound.com / UltrawideWallpapers.net), source at
   [github.com/shootthesound/ComfyUI-H3Studio](https://github.com/shootthesound/ComfyUI-H3Studio "github.com/shootthesound/ComfyUI-H3Studio"). 
   
-  The director node, H3 timeline foundations, reference/keyframe handling and prompt formatting approach originate there. If you find the underlying work useful, consider supporting him directly on through the methods on his Github's project pages. 
+  The director node, H3 timeline foundations, reference/keyframe handling and prompt formatting approach originate there. If you find the underlying work useful, consider supporting him directly through the methods on his Github's project pages. 
 
 **External projects and assets**
 
@@ -103,7 +103,7 @@ Fix bugs, etc.
   (V1/V2/V3-A/V3-B drop-in checkpoints auto-detected; V3-A recommended),
   built on George0667's MiniMax_Temporal_Upscaler (CC BY-NC 4.0).
 - **Motion context approach** — inspired by **HerrgottMargott**
- [ github.com/HerrgottMargott/Herrgotts-H3-Infinite-Continuation-Suite](https:// github.com/HerrgottMargott/Herrgotts-H3-Infinite-Continuation-Suite " github.com/HerrgottMargott/Herrgotts-H3-Infinite-Continuation-Suite").
+ [github.com/HerrgottMargott/Herrgotts-H3-Infinite-Continuation-Suite](https://github.com/HerrgottMargott/Herrgotts-H3-Infinite-Continuation-Suite "github.com/HerrgottMargott/Herrgotts-H3-Infinite-Continuation-Suite").
 - **TARA-H3** — [github.com/alisson-anjos/TARA-H3](https://github.com/alisson-anjos/TARA-H3 "github.com/alisson-anjos/TARA-H3") (GPL-3.0, separate pack;
   not bundled).
 - **MiniMax H3** — model and official prompt conventions by MiniMax.
