@@ -1,4 +1,6 @@
 # ComfyUI-H3TED
+![Example Screenshot](media/example_screenshot.png)
+
 Timeline Editor (TED) for Minimax H3. An extensive modification based on ComfyUI-H3Studio by Peter Neill (ShootTheSound) [github.com/shootthesound/ComfyUI-H3Studio](https://github.com/shootthesound/ComfyUI-H3Studio "github.com/shootthesound/ComfyUI-H3Studio"), with additional features, some borrowed from other nodes and implementations mentioned in the Credits section.
 
 Some of the additions are:
