@@ -1283,10 +1283,10 @@ class H3TED(io.ComfyNode):
                     tooltip="H3-TED: the noise object for the internal render (e.g. RandomNoise). Its seed also drives the detail/re-render passes."),
                 io.Boolean.Input("anime_cadence", default=False,
                     tooltip="AnimeCadence (adapted): after decoding, hold each drawing for 2-3 frames so the clip animates on twos/threes instead of every frame. Only applies when the internal render runs."),
-                io.Combo.Input("cadence_mode", options=["twos", "threes", "fours", "h3_token_twos", "h3_token_fours", "auto", "adaptive", "ones"], default="twos",
-                    tooltip="AnimeCadence mode. twos/threes/fours hold a drawing for that many frames; h3_token_* align the holds to H3's latent token grid (good before a v2v re-encode); auto follows the cadence the clip already has; adaptive holds until the picture has moved far enough."),
+                io.Combo.Input("cadence_mode", options=["twos", "threes", "fours", "h3_token_twos", "h3_token_fours", "auto", "adaptive", "ones", "auto_twos", "auto_threes"], default="twos",
+                    tooltip="AnimeCadence mode. twos/threes/fours hold a drawing for that many frames; h3_token_* align the holds to H3's latent token grid (good before a v2v re-encode); auto follows the cadence the clip already has (needs >= 3 frames per shot, shorter shots stay on ones); auto_twos/auto_threes follow the clip but choose only that hold length per shot; adaptive holds until the picture has moved far enough. Cuts always split holds."),
                 io.Combo.Input("cadence_pick", options=["sharpest", "first", "middle"], default="sharpest",
-                    tooltip="Which source frame becomes the held drawing. sharpest keeps the crispest line art and skips smeared in-betweens."),
+                    tooltip="Which source frame becomes the held drawing. sharpest keeps the crispest line art and skips smeared in-betweens; first keeps one-frame impact flashes; middle uses the center of the slot."),
                 io.Float.Input("cadence_sensitivity", default=1.0, min=0.1, max=10.0, step=0.05,
                     tooltip="AnimeCadence adaptive mode only: higher starts a new drawing sooner."),
                 io.Boolean.Input("relay_hires", default=False,
@@ -1294,17 +1294,17 @@ class H3TED(io.ComfyNode):
                 io.Float.Input("hires_scale", default=1.5, min=1.0, max=3.0, step=0.05,
                     tooltip="RelayHires: factor applied to the pass-1 resolution before the detail pass (1.5 = 150%). Snapped to the model's 32px grid."),
                 io.Float.Input("hires_sigma", default=0.6, min=0.05, max=0.95, step=0.05,
-                    tooltip="RelayHires: sigma the detail pass starts from (the pack uses 0.60). Lower = closer to the upscaled pass-1 frames, higher = more redraw."),
+                    tooltip="RelayHires: sigma the detail pass starts from. 0.60 is the 0.5 MP take recipe; 0.45 is recommended from a 1 MP pass. Lower = closer to the upscaled pass-1 frames, higher = more redraw."),
                 io.Int.Input("hires_steps", default=2, min=1, max=20,
                     tooltip="RelayHires: number of steps in the detail pass (the pack ships one; two is a little smoother)."),
                 io.Boolean.Input("res_cascade", default=False,
-                    tooltip="ResCascade (adapted): change resolution part-way through the internal render. The sampler stops at the split sigma, the latent is resized, and sampling continues on the same trajectory."),
+                    tooltip="ResCascade (adapted): change resolution part-way through the internal render. The sampler stops at the split sigma; the clean x0 prediction and the flow noise are resized separately (bicubic up / area down, noise variance-preserving) and recomposed at the same sigma, so sampling continues on the same trajectory. Audio is resolution-independent."),
                 io.Float.Input("cascade_split", default=0.5, min=0.05, max=0.95, step=0.05,
                     tooltip="ResCascade: fraction of the schedule completed before the resize (0.5 = halfway)."),
                 io.Float.Input("cascade_scale", default=1.5, min=0.5, max=3.0, step=0.05,
-                    tooltip="ResCascade: latent resize factor at the split (1.5 = 150% width and height)."),
+                    tooltip="ResCascade: latent resize factor at the split (1.5 = 150% width and height). The clean x0 prediction and flow noise are resized separately: x0 bicubic up / area down, noise variance-preserving so it stays white noise at the new size."),
                 io.Boolean.Input("fast_derope", default=False,
-                    tooltip="FastDerope / De-rope (adapted): fast-motion cleanup. Finds frames where motion is fast enough to smear, blends nearby frames over them, runs a short redraw pass, then splices the redrawn frames back with a blended edge. In the timeline editor, presets (Light / Balanced / High / Auto / Manual) fill these four dials."),
+                    tooltip="FastDerope / De-rope (adapted): fast-motion cleanup. Finds sustained fast motion per shot (camera motion and shot cuts excluded; a burst never leaks into a still neighbouring shot), blends nearby frames over them, runs a short redraw pass, matches the redraw's exposure per shot and splices the redrawn frames back with a cut-locked blended edge and optional static-background lock. In the timeline editor, presets (Light / Balanced / High / Auto / Manual) fill these dials."),
                 io.Float.Input("derope_threshold", default=0.09, min=0.0, max=2.0, step=0.005,
                     tooltip="FastDerope motion trigger: how fast motion must be in a 4-frame burst before it is redrawn, in frame widths per frame (camera motion removed when OpenCV is available). Lower catches more action; dialogue/dance <= 0.08; punches/crashes 0.10-0.60."),
                 io.Float.Input("derope_sigma", default=0.45, min=0.05, max=0.9, step=0.05,
@@ -1426,6 +1426,23 @@ class H3TED(io.ComfyNode):
                     tooltip="How many times the seamless loop repeats in the delivered frames/audio. 1 = one lap; 2+ repeats inside the same output with no gap in picture or sound."),
                 io.Combo.Input("loop_references", optional=True, options=["in step", "free"], default="in step",
                     tooltip="Timed reference videos/audio in seamless loop mode. 'in step' keeps each reference moment tied to the same loop moment (first lap follows the loop ring); 'free' leaves references fixed so they lend only look or voice, not timing."),
+                # ---- Anime Cadence camera / bounds (appended) ---------------
+                # Append-only: widgets_values is positional. hold = original
+                # whole-frame hold; smooth/follow need OpenCV and gracefully
+                # fall back to hold when it is unavailable.
+                io.Combo.Input("cadence_camera", optional=True, options=["hold", "smooth", "follow"], default="hold",
+                    tooltip="AnimeCadence camera handling while the camera moves. hold (default): hold the whole frame, camera steps on 2s/3s. smooth: leave moving-camera frames on real 1s frames and hold only where the camera is still. follow: hold the drawing but pan it along a pure 2D camera move every frame, falling back to real 1s on 3D zooms / push-ins / strong parallax or unsure spans. smooth/follow need OpenCV (cv2); without it they fall back to hold. Follow planning uses camera-compensated motion in auto modes. Internal render only."),
+                io.Int.Input("cadence_min_hold", optional=True, default=2, min=1, max=8,
+                    tooltip="AnimeCadence adaptive mode: minimum frames before a new drawing can start (default 2)."),
+                io.Int.Input("cadence_max_hold", optional=True, default=4, min=1, max=24,
+                    tooltip="AnimeCadence adaptive mode: maximum frames a drawing may be held before a new one starts (default 4)."),
+                io.Int.Input("cadence_offset", optional=True, default=0, min=0, max=3,
+                    tooltip="AnimeCadence fixed modes (twos/threes/fours): starting phase offset in frames (default 0 = first drawing starts at frame 0)."),
+                # ---- Fast De-Rope splice options (appended) ----------------
+                io.Boolean.Input("derope_match_exposure", optional=True, default=True,
+                    tooltip="Fast De-Rope: match the redraw's exposure/colour to pass 1 with one gain per shot and colour channel (median ratio clamped 0.85-1.2), so a redrawn burst does not come back darker/brighter or flicker. On by default."),
+                io.Float.Input("derope_restore_static", optional=True, default=0.03, min=0.0, max=1.0, step=0.005,
+                    tooltip="Fast De-Rope static lock: keep pass-1 pixels in regions that stay still across a whole shot (grey change below this threshold per 16 px cell, default 0.03; 0 = redraw the whole frame inside a burst). Prevents static backgrounds from boiling in the redraw and preserves pass-1 detail."),
             ],
             outputs=[io.Conditioning.Output(display_name="positive"), io.Latent.Output(),
                      io.Float.Output(display_name="v2v_denoise",
@@ -1575,7 +1592,13 @@ class H3TED(io.ComfyNode):
                 # Per-track prompts / guide audio mute (appended)
                 v2v_prompt="", motion_transfer_prompt="", ref_video_mute=False,
                 # Seamless loop (appended)
-                seamless_loop=False, loop_plays=1, loop_references="in step") -> io.NodeOutput:
+                seamless_loop=False, loop_plays=1, loop_references="in step",
+                # Anime Cadence camera / bounds (appended)
+                cadence_camera="hold", cadence_min_hold=2,
+                cadence_max_hold=4, cadence_offset=0,
+                # Fast De-Rope splice options (appended)
+                derope_match_exposure=True,
+                derope_restore_static=0.03) -> io.NodeOutput:
         # Res multiplier: the widgets stay the composition's BASE size (that is
         # what the editor shows and remembers); the canvas actually generated is
         # base x multiplier on the model's 32px grid. Applied FIRST so the v2v
@@ -2794,7 +2817,12 @@ class H3TED(io.ComfyNode):
                 desmear_motion_mode=desmear_motion_mode,
                 desmear_steps=desmear_steps, desmear_sharpen=desmear_sharpen,
                 seamless_loop=loop_on, loop_references=loop_refs,
-                loop_plays=loop_plays)
+                loop_plays=loop_plays, cadence_camera=cadence_camera,
+                cadence_min_hold=cadence_min_hold,
+                cadence_max_hold=cadence_max_hold,
+                cadence_offset=cadence_offset,
+                derope_match_exposure=derope_match_exposure,
+                derope_restore_static=derope_restore_static)
         elif context_windows:
             logging.info("H3-TED: context_windows is enabled, but no "
                          "internal render runs (model + sampler + sigmas + noise "

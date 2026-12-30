@@ -156,14 +156,18 @@ def _stage_cb(progress, base, span):
     return cb
 
 
-def sample_once(model, positive, noise, sampler, sigmas, latent, on_step=None):
+def sample_once(model, positive, noise, sampler, sigmas, latent, on_step=None,
+                capture_x0=None):
     """One SamplerCustomAdvanced-equivalent pass.
 
     Mirrors the core node: fixes empty channels, honours a latent noise mask,
     runs the guider and returns a latent dict with the processed samples --
     already in the clean (x0) convention because ``Guider.sample`` inverse-scales
     at the last sigma.  ``on_step(step, total_steps)`` forwards real sampler
-    progress to the internal render's overall progress bar.
+    progress to the internal render's overall progress bar.  When
+    ``capture_x0`` is a dict, the last denoised x0 prediction is stored in
+    ``capture_x0["x0_out"]`` (process_latent_out convention), which ResCascade
+    needs to resize the clean latent and the noise separately.
     """
     from comfy_extras.nodes_custom_sampler import Guider_Basic
 
@@ -182,6 +186,11 @@ def sample_once(model, positive, noise, sampler, sigmas, latent, on_step=None):
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
 
     def _cb(step, x0, x, total_steps):
+        if capture_x0 is not None:
+            try:
+                capture_x0["x0"] = x0.detach().clone()
+            except Exception:
+                pass
         if on_step is not None:
             try:
                 on_step(step + 1, total_steps)
@@ -190,7 +199,8 @@ def sample_once(model, positive, noise, sampler, sigmas, latent, on_step=None):
 
     samples = guider.sample(
         noise.generate_noise(latent), latent_image, sampler, sigmas,
-        denoise_mask=noise_mask, callback=(_cb if on_step is not None else None),
+        denoise_mask=noise_mask,
+        callback=(_cb if (on_step is not None or capture_x0 is not None) else None),
         disable_pbar=disable_pbar, seed=int(getattr(noise, "seed", 0)))
     samples = samples.to(mm.intermediate_device())
 
@@ -198,6 +208,18 @@ def sample_once(model, positive, noise, sampler, sigmas, latent, on_step=None):
     out.pop("downscale_ratio_spacial", None)
     out.pop("downscale_ratio_temporal", None)
     out["samples"] = samples
+    if capture_x0 is not None and "x0" in capture_x0:
+        try:
+            x0 = capture_x0.pop("x0")
+            if getattr(samples, "is_nested", False) and not getattr(
+                    x0, "is_nested", False):
+                shapes = [tuple(t.shape) for t in samples.unbind()]
+                x0 = comfy.nested_tensor.NestedTensor(
+                    comfy.utils.unpack_latents(x0, shapes))
+            capture_x0["x0_out"] = guider.model_patcher.model.process_latent_out(
+                x0.cpu())
+        except Exception as exc:
+            log.warning("H3-TED: could not capture denoised x0 (%s).", exc)
     return out
 
 
@@ -262,36 +284,101 @@ def _fit_keyframes(positive, size):
 # ---------------------------------------------------------------------------
 # ResCascade: resize the latent part-way through the schedule
 # ---------------------------------------------------------------------------
-def _resize_latent_video(samples, scale):
-    """Resize the H,W of the video stream of a nested latent, keep audio."""
-    nested = getattr(samples, "is_nested", False)
-    parts = list(samples.unbind()) if nested else [samples]
-    video = parts[0]
+def _latent_streams(samples):
+    if getattr(samples, "is_nested", False):
+        return list(samples.unbind())
+    return [samples]
+
+
+def _pack_latent_streams(streams):
+    if len(streams) == 1:
+        return streams[0]
+    return comfy.nested_tensor.NestedTensor(tuple(streams))
+
+
+def _resize_spatial_latent(x, nh, nw, mode):
+    """Resize the H,W of a [B,C,T,H,W] latent stream."""
+    b, c, t, h, w = x.shape
+    if (h, w) == (nh, nw):
+        return x
+    y = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+    if mode == "area":
+        y = F.interpolate(y, size=(nh, nw), mode="area")
+    else:
+        y = F.interpolate(y, size=(nh, nw), mode=mode, align_corners=False)
+    return y.reshape(b, t, c, nh, nw).permute(0, 2, 1, 3, 4)
+
+
+def _resize_latent_video(samples, scale, mode=None):
+    """Fallback: resize the video stream directly, keep audio."""
+    streams = _latent_streams(samples)
+    video = streams[0]
     b, c, t, h, w = video.shape
     nh = max(2, int(round(h * float(scale) / 2.0)) * 2)
     nw = max(2, int(round(w * float(scale) / 2.0)) * 2)
     if (nh, nw) == (h, w):
         return samples
-    v = video.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w).float()
-    v = F.interpolate(v, size=(nh, nw), mode="bicubic", align_corners=False)
-    v = v.reshape(b, t, c, nh, nw).permute(0, 2, 1, 3, 4).to(video.dtype)
-    parts[0] = v
-    log.info("H3-TED ResCascade: video latent %dx%d -> %dx%d.",
-             w, h, nw, nh)
-    if not nested:
-        return parts[0]
-    return comfy.nested_tensor.NestedTensor(tuple(parts))
+    if mode is None:
+        mode = "bicubic" if (nh * nw) > (h * w) else "area"
+    v = _resize_spatial_latent(video, nh, nw, mode).to(video.dtype)
+    log.info("H3-TED ResCascade: video latent %dx%d -> %dx%d (%s).",
+             w, h, nw, nh, mode)
+    return _pack_latent_streams([v] + streams[1:])
+
+
+def _block_mean(x, kh, kw):
+    b, c, t, h, w = x.shape
+    return x.reshape(b, c, t, h // kh, kh, w // kw, kw).mean(dim=(4, 6))
+
+
+def _repeat(x, kh, kw):
+    return x.repeat_interleave(kh, dim=3).repeat_interleave(kw, dim=4)
+
+
+def _resize_eps(eps, nh, nw, gen):
+    """Resize flow noise eps so it stays unit-variance white noise.
+
+    From H3 ResSwitch: shrinking combines blocks and rescales by sqrt(area);
+    growing keeps each block's mean with nearest-neighbour upsampling and adds
+    fresh residual noise inside each block; non-integer scales fall back to
+    bilinear interpolation renormalised to the per-channel std.
+    """
+    b, c, t, h, w = eps.shape
+    std = eps.float().std(dim=(0, 2, 3, 4), keepdim=True).to(eps.dtype)
+
+    def fresh():
+        return torch.randn((b, c, t, nh, nw), generator=gen,
+                           dtype=torch.float32).to(eps.device, eps.dtype) * std
+
+    if h % nh == 0 and w % nw == 0:  # integer downscale
+        kh, kw = h // nh, w // nw
+        return _block_mean(eps, kh, kw) * (kh * kw) ** 0.5
+    if nh % h == 0 and nw % w == 0:  # integer upscale
+        kh, kw = nh // h, nw // w
+        z = fresh()
+        return (_repeat(eps, kh, kw) / (kh * kw) ** 0.5
+                + z - _repeat(_block_mean(z, kh, kw), kh, kw))
+    y = _resize_spatial_latent(eps, nh, nw, "bilinear")
+    ystd = y.float().std(dim=(0, 2, 3, 4), keepdim=True).to(y.dtype).clamp_min(1e-6)
+    return y / ystd * std
 
 
 def cascade_render(model, positive, noise, sampler, sigmas, latent,
                    split, scale, progress=None, progress_base=0, progress_span=0):
     """Run the schedule in two stages, resizing the latent between them.
 
-    The first stage stops at sigma s and hands back the sample already divided
-    by (1 - s) (CONST flow inverse scaling, exactly like ResSwitch's "output").
-    The second stage starts at the same s with empty noise: noise_scaling puts
-    it back at x_s, so the trajectory carries on without a jump.  Only the
-    video stream is resized; audio is resolution-independent.
+    The first stage stops at sigma s and hands back output = x_s / (1 - s)
+    (CONST flow inverse scaling, like ResSwitch's ``output``) plus the last
+    predicted x0.  The clean x0 and the noise eps are extracted and resized
+    separately so eps stays unit-variance white noise at the new size, then
+    recomposed at the same sigma s:
+        eps  = (output - x0) * (1 - s) / s
+        v    = resize(x0) + resize(eps) * s / (1 - s)
+    The second stage starts at the same s with empty noise; noise_scaling
+    turns v back into x_s, so the trajectory carries on without a jump.  Only
+    the video stream is resized; audio is resolution-independent.  If the
+    denoised x0 could not be captured it falls back to resizing the video
+    stream directly.
     """
     n = int(sigmas.shape[-1])
     steps = n - 1
@@ -310,14 +397,49 @@ def cascade_render(model, positive, noise, sampler, sigmas, latent,
 
     span1 = progress_span * (float(k) / float(steps))
     span2 = progress_span - span1
+    cap = {}
     out1 = sample_once(model, positive, noise, sampler, sigmas[:k + 1], latent,
-                       on_step=_stage_cb(progress, progress_base, span1))
-    resized = _resize_latent_video(out1["samples"], scale)
+                       on_step=_stage_cb(progress, progress_base, span1),
+                       capture_x0=cap)
+    noisy = out1["samples"]
+    resized = None
+    x0 = cap.get("x0_out")
+    if x0 is not None:
+        try:
+            xs = _latent_streams(noisy)
+            ds = _latent_streams(x0)
+            if ds and tuple(ds[0].shape) == tuple(xs[0].shape):
+                out_v = xs[0].float()
+                x0_v = ds[0].float()
+                eps = (out_v - x0_v) * ((1.0 - s_k) / s_k)
+                b, c, t, h, w = x0_v.shape
+                nh = max(2, int(round(h * float(scale) / 2.0)) * 2)
+                nw = max(2, int(round(w * float(scale) / 2.0)) * 2)
+                if (nh, nw) == (h, w):
+                    resized = noisy
+                else:
+                    mode = "bicubic" if (nh * nw) > (h * w) else "area"
+                    x0n = _resize_spatial_latent(x0_v, nh, nw, mode)
+                    seed = int(getattr(noise, "seed", 0)) & 0xFFFFFFFFFFFFFFFF
+                    gen = torch.Generator(device="cpu").manual_seed(seed)
+                    epsn = _resize_eps(eps.detach().cpu(), nh, nw, gen)
+                    epsn = epsn.to(device=x0n.device, dtype=x0n.dtype)
+                    v = x0n + epsn * (s_k / (1.0 - s_k))
+                    resized = _pack_latent_streams([v.to(xs[0].dtype)]
+                                                   + xs[1:])
+                    log.info("H3-TED ResCascade: video latent %dx%d -> %dx%d "
+                             "(%s, x0+eps preserved).", w, h, nw, nh, mode)
+        except Exception as exc:
+            log.warning("H3-TED ResCascade: variance-preserving resize failed "
+                        "(%s); resizing the latent directly.", exc)
+            resized = None
+    if resized is None:
+        resized = _resize_latent_video(noisy, scale)
     stage = dict(out1)
     stage["samples"] = resized
 
     # keyframe latents were sized for pass 1; drop the ones that no longer fit
-    video = list(resized.unbind())[0] if resized.is_nested else resized
+    video = _latent_streams(resized)[0]
     fitted = _fit_keyframes(positive, video.shape[-2:])
 
     return sample_once(model, fitted, _empty_noise(), sampler,
@@ -382,6 +504,57 @@ def _runs(mask):
             out.append((start, i - start))
             start = None
     return out
+
+
+def _shot_bounds(cuts):
+    """Shot intervals [(start, end), ...] from bool per-frame cut flags."""
+    n = len(cuts)
+    out, start = [], 0
+    for i in range(1, n):
+        if cuts[i]:
+            out.append((start, i))
+            start = i
+    out.append((start, n))
+    return out
+
+
+def _window_sums(seq, width=4):
+    """Sums of consecutive ``width``-frame windows over a shot's per-frame speeds."""
+    if len(seq) < width:
+        return []
+    return [sum(seq[i:i + width]) for i in range(0, len(seq) - width + 1)]
+
+
+def _still_frames_list(speed, cut, still_thr=0.015):
+    """Frames whose own-shot 4-frame windows all stay below still_thr."""
+    s = [0.0 if cut[i] else float(speed[i]) for i in range(len(speed))]
+    still = [False] * len(s)
+    for f0, f1 in _shot_bounds(cut):
+        sk = s[f0:f1]
+        w = _window_sums(sk)
+        if not w:
+            continue
+        for i in range(len(sk)):
+            cover = w[max(0, i - 3):min(len(w), i + 1)]
+            still[f0 + i] = bool(cover) and max(cover) < still_thr
+    return still
+
+
+def _own_shot_hot_list(speed, cut, thr, margin):
+    """Hot mask computed per shot, so a burst never leaks into another shot."""
+    s = [0.0 if cut[i] else float(speed[i]) for i in range(len(speed))]
+    own = [False] * len(s)
+    for f0, f1 in _shot_bounds(cut):
+        sk = s[f0:f1]
+        w = _window_sums(sk)
+        if not w:
+            continue
+        for a, ln in _runs([x > thr for x in w]):
+            lo = f0 + max(0, a - margin)
+            hi = f0 + min(len(sk), a + ln + 3 + margin)
+            for k in range(lo, hi):
+                own[k] = True
+    return own
 
 
 def _pixdiff_measure(frames):
@@ -450,26 +623,39 @@ def _cv2_measure(frames):
     return torch.from_numpy(speed), torch.from_numpy(cut)
 
 
-def _hot_frames(speed, cut, thr, min_windows, margin):
-    s = speed.clone()
-    s[cut] = 0.0
-    n = int(s.numel())
-    hot = torch.zeros(n, dtype=torch.bool)
+def _hot_frames(speed, cut, thr, min_windows, margin, still_thr=0.015):
+    """Sustained fast-motion frames, cut/shot aware (from FastDerope v0.3).
+
+    A burst may not leak into a neighbouring still shot just before/after a
+    cut: a talking head next to an action shot must stay pass-1 (the re-render
+    runs without the soundtrack, so a redrawn talking mouth would freeze).
+    """
+    s = [0.0 if bool(cut[i]) else float(speed[i]) for i in range(len(speed))]
+    c = [bool(x) for x in cut]
+    n = len(s)
+    hot = [False] * n
     if n < 4:
-        return hot
-    w = F.conv1d(s.view(1, 1, -1),
-                 torch.ones(1, 1, 4, dtype=s.dtype), padding=0).view(-1)
-    for a, ln in _runs((w > float(thr)).tolist()):
+        return torch.zeros(n, dtype=torch.bool)
+    w = _window_sums(s)
+    for a, ln in _runs([x > float(thr) for x in w]):
         if ln >= int(min_windows):
-            hot[a:a + ln + 3] = True
-    if margin and hot.any():
-        idx = torch.where(hot)[0].tolist()
+            for k in range(a, min(n, a + ln + 3)):
+                hot[k] = True
+    if margin and any(hot):
+        idx = [i for i, v in enumerate(hot) if v]
         for i in idx:
-            hot[max(0, i - int(margin)):min(n, i + int(margin) + 1)] = True
-    return hot
+            for k in range(max(0, i - int(margin)),
+                           min(n, i + int(margin) + 1)):
+                hot[k] = True
+    still = _still_frames_list(s, c, still_thr=still_thr)
+    own = _own_shot_hot_list(s, c, float(thr), int(margin))
+    out = [hot[i] and not (still[i] and not own[i]) and not c[i]
+           for i in range(n)]
+    return torch.tensor(out, dtype=torch.bool)
 
 
-def _measure_motion(frames, threshold, min_windows=5, margin=4):
+def _measure_motion_gate(frames, threshold, min_windows=5, margin=4):
+    """Return ``(hot[S], cuts[T])`` sharing the same motion/cut measure."""
     if cv2 is not None:
         try:
             speed, cut = _cv2_measure(frames.detach().cpu())
@@ -479,36 +665,143 @@ def _measure_motion(frames, threshold, min_windows=5, margin=4):
             speed, cut = _pixdiff_measure(frames)
     else:
         speed, cut = _pixdiff_measure(frames)
-    return _hot_frames(speed, cut, threshold, min_windows, margin)
+    cut = cut.to(dtype=torch.bool)
+    hot = _hot_frames(speed, cut, threshold, min_windows, margin)
+    return hot, cut
 
 
-def _smear(frames, hot, feather):
-    """Temporal smear over hot frames + a feathered per-frame splice weight."""
+def _measure_motion(frames, threshold, min_windows=5, margin=4):
+    return _measure_motion_gate(frames, threshold, min_windows, margin)[0]
+
+
+def _smear(frames, hot, feather, cuts=None):
+    """Temporal smear over hot frames + a feathered per-frame splice weight.
+
+    Smear and feathering stay inside each shot: a drawing / crossfade must
+    never blend frames from two different shots across a hard cut.
+    """
     t = frames.shape[0]
     smeared = frames.clone()
+    cut_list = ([bool(x) for x in cuts] if cuts is not None
+                else [False] * t)
+    bounds = _shot_bounds(cut_list)
+    shot_of = [(0, t)] * t
+    for s, e in bounds:
+        for k in range(s, e):
+            shot_of[k] = (s, e)
     idx = torch.where(hot)[0].tolist()
     for i in idx:
-        a, b = max(0, i - 1), min(t, i + 2)
+        s, e = shot_of[i]
+        a, b = max(s, i - 1), min(e, i + 2)
         smeared[i] = frames[a:b].float().mean(0)
     weight = hot.float()
     if feather and t > 1:
         k = 2 * int(feather) + 1
         kernel = torch.ones(1, 1, k, dtype=weight.dtype) / float(k)
-        weight = F.conv1d(weight.view(1, 1, -1), kernel,
-                          padding=int(feather)).view(-1).clamp(0.0, 1.0)
+        smoothed = torch.zeros_like(weight)
+        for s, e in bounds:
+            if e <= s:
+                continue
+            seg = weight[s:e]
+            smoothed[s:e] = F.conv1d(
+                seg.view(1, 1, -1), kernel,
+                padding=int(feather)).view(-1)
+        weight = smoothed.clamp(0.0, 1.0)
+    if any(cut_list):
+        cut_t = torch.tensor(cut_list, device=weight.device, dtype=weight.dtype)
+        weight = weight * (1.0 - cut_t)
     return smeared, weight
 
 
+def _static_keep_map(frames, cuts, thr):
+    """Per-shot static-region mask [T, gh, gw]: 1 = keep pass-1 pixels.
+
+    A 16 px cell counts as static only if it stays still across its whole shot
+    (still in >=85% of frames and never a big move), with a one-cell margin
+    around moving cells. Mirrors FastDerope's shot_static_map.
+    """
+    if thr <= 0.0:
+        return None
+    g = frames[..., :3].float().mean(-1)
+    t = g.shape[0]
+    if t == 0:
+        return None
+    d = torch.zeros_like(g)
+    ar = torch.arange(t, device=g.device)
+    for k in (-2, -1, 1, 2):
+        idx = torch.clamp(ar + k, 0, t - 1)
+        d = torch.maximum(d, (g - g[idx]).abs())
+    cells = F.avg_pool2d(d[:, None], 16, 16, ceil_mode=True)[:, 0]
+    gh, gw = cells.shape[1], cells.shape[2]
+    out = torch.zeros((t, gh, gw), dtype=torch.float32, device=frames.device)
+    bounds = _shot_bounds([bool(x) for x in cuts])
+    for s, e in bounds:
+        if e <= s:
+            continue
+        cs = cells[s:e]
+        keep = ((cs >= thr).float().mean(0) <= 0.15) & (cs.amax(0) < 5.0 * thr)
+        moving = F.max_pool2d((~keep).float()[None, None], 3, 1, 1)[0, 0]
+        out[s:e] = (1.0 - moving)
+    return out
+
+
+def _match_exposure(redrawn, baseline, cuts):
+    """Per-shot, per-channel gain matching the redraw to pass-1 exposure.
+
+    One constant gain per shot/channel keeps the redraw from flickering and
+    stops it coming back a few percent darker/brighter than pass 1.
+    """
+    gains = []
+    for s, e in _shot_bounds([bool(x) for x in cuts]):
+        if e <= s:
+            continue
+        bmean = baseline[s:e].float().to(redrawn.device).mean(dim=(1, 2))
+        rmean = redrawn[s:e].float().mean(dim=(1, 2)).clamp_min(1e-4)
+        gain = (bmean / rmean).median(dim=0).values.clamp(0.85, 1.2)
+        gains.append(gain)
+        redrawn[s:e] = (redrawn[s:e].float() * gain).clamp_(0.0, 1.0)
+    return gains
+
+
+def _splice_derope(frames, redrawn, weight, cuts, restore_static=0.0):
+    """Blend the redrawn frames back with an optional static-region lock."""
+    t, h, w = frames.shape[0], frames.shape[1], frames.shape[2]
+    out = frames.clone()
+    keep = _static_keep_map(frames, cuts, float(restore_static))
+    for i in range(t):
+        wi = float(weight[i])
+        if wi <= 1e-6:
+            continue
+        if keep is not None:
+            ki = F.interpolate(keep[i][None, None], size=(h, w),
+                               mode="bilinear", align_corners=False)
+            ki = F.avg_pool2d(ki, 9, 1, 4,
+                              count_include_pad=False)[0, 0].clamp(0.0, 1.0)
+            wi_frame = wi * (1.0 - ki)
+            wv = wi_frame[..., None].to(out.dtype)
+            out[i] = (out[i].float() * (1.0 - wv)
+                      + redrawn[i].float() * wv).clamp_(0.0, 1.0)
+        else:
+            wv = wi
+            out[i] = (out[i].float() * (1.0 - wv)
+                      + redrawn[i].float() * wv).clamp_(0.0, 1.0)
+    return out
+
+
 def derope_render(model, positive, noise, sampler, sigmas, vae, latent,
-                  frames, threshold, sigma_start, steps, feather, on_step=None):
+                  frames, threshold, sigma_start, steps, feather, on_step=None,
+                  match_exposure=True, restore_static=0.03):
     """Gate, smear, re-render and splice fast-motion frames.
 
     The whole clip is re-rendered at low sigma on the smeared init (a segment
     crop would have to satisfy H3's 17k+5 frame grid and drag its own audio
     context along); only the gated frames are spliced back, with a feathered
-    edge so the join does not pop.
+    edge so the join does not pop. Gating/smearing/splicing are cut-aware: a
+    burst never spills into a still neighbouring shot, calm frames stay pass 1,
+    and the redraw's exposure can be matched per shot. Static regions can keep
+    pass-1 pixels (restore_static threshold: 0.03 recommended, 0 = off).
     """
-    hot = _measure_motion(frames, threshold)
+    hot, cuts = _measure_motion_gate(frames, threshold)
     n_hot = int(hot.sum())
     if n_hot == 0:
         log.info("H3-TED FastDerope: no sustained fast motion above "
@@ -516,11 +809,13 @@ def derope_render(model, positive, noise, sampler, sigmas, vae, latent,
         return frames
 
     runs = _runs(hot.tolist())
-    log.info("H3-TED FastDerope: %d hot frame(s) in %d run(s) %s; "
-             "smear + %d-step re-render + %d-frame feather.",
-             n_hot, len(runs), runs[:8], int(steps), int(feather))
+    cut_pts = [i for i in range(len(cuts)) if bool(cuts[i])]
+    log.info("H3-TED FastDerope: %d hot frame(s) in %d run(s) %s, %d "
+             "cut(s); smear + %d-step re-render + %d-frame feather.",
+             n_hot, len(runs), runs[:8], len(cut_pts), int(steps),
+             int(feather))
 
-    smeared, weight = _smear(frames, hot, feather)
+    smeared, weight = _smear(frames, hot, feather, cuts)
     video = vae.encode(smeared)
     samples = latent.get("samples")
     if samples is not None and getattr(samples, "is_nested", False):
@@ -546,8 +841,17 @@ def derope_render(model, positive, noise, sampler, sigmas, vae, latent,
                     "vs %d; splice skipped.",
                     redrawn.shape[0], frames.shape[0])
         return frames
-    w = weight.to(frames.device).view(-1, 1, 1, 1)
-    return (frames.float() * (1.0 - w) + redrawn.float() * w).clamp(0.0, 1.0)
+    cut_list = [bool(x) for x in cuts]
+    if match_exposure:
+        gains = _match_exposure(redrawn, frames, cut_list)
+        if gains:
+            log.info("H3-TED FastDerope: exposure gain per shot %s.",
+                     [round(float(g.mean().item()), 3) for g in gains])
+    if restore_static and restore_static > 0.0:
+        log.info("H3-TED FastDerope: static pass-1 lock at threshold %.3f.",
+                 float(restore_static))
+    return _splice_derope(frames, redrawn, weight, cut_list,
+                          float(restore_static or 0.0))
 
 
 # ---------------------------------------------------------------------------
@@ -663,11 +967,14 @@ def _auto_starts(d, n_opts=(2, 3), switch=4.0, cut=8.0):
             bp.append(src)
         cost = new
         back.append(bp)
-    i = min(range(len(states)), key=lambda k: cost[k])
-    path = [i]
-    for i in range(t - 1, 0, -1):
-        i = back[i - 1][i]
-        path.append(i)
+    # Viterbi backtrace: keep the state index separate from the time step
+    # (reusing one variable made the loop use the time index as a state index
+    # and crashed with IndexError on clips longer than the state count).
+    idx = min(range(len(states)), key=lambda k: cost[k])
+    path = [idx]
+    for step in range(t - 1, 0, -1):
+        idx = back[step - 1][idx]
+        path.append(idx)
     path.reverse()
     starts = [i for i in range(t)
               if (i - states[path[i]][1]) % states[path[i]][0] == 0 or i == 0]
@@ -680,7 +987,7 @@ def _auto_starts(d, n_opts=(2, 3), switch=4.0, cut=8.0):
 
 
 def _plan_holds(images, mode="twos", min_hold=2, max_hold=4,
-                sensitivity=1.0, offset=0, cuts=None):
+                sensitivity=1.0, offset=0, cuts=None, d=None):
     t = images.shape[0]
     if mode == "ones":
         return list(range(t))
@@ -700,15 +1007,22 @@ def _plan_holds(images, mode="twos", min_hold=2, max_hold=4,
         starts = _token_twos_starts(t)
     elif mode == "h3_token_fours":
         starts = _token_fours_starts(t)
-    elif mode == "auto":
-        g = _gray_small(images)
-        d = [0.0] + [_region_diff(g[i], g[i - 1]) for i in range(1, t)]
+    elif mode in ("auto_twos", "auto_threes", "auto"):
+        n_opts = {"auto_twos": (2,), "auto_threes": (3,),
+                  "auto": (2, 3)}[mode]
+        # `d` lets a camera-aware caller pass camera-compensated motion, so a
+        # pan alone does not read as a new drawing. Otherwise measure frames.
+        if d is None or len(d) != t:
+            g = _gray_small(images)
+            d = [0.0] + [_region_diff(g[i], g[i - 1]) for i in range(1, t)]
+        else:
+            d = [float(x) for x in d]
         if not cut_pts:
-            return _auto_starts(d)
+            return _auto_starts(d, n_opts)
         starts = []
         for a, b in zip(bounds[:-1], bounds[1:]):
             seg = [0.0] + list(d[a + 1:b])
-            starts.extend(a + x for x in _auto_starts(seg))
+            starts.extend(a + x for x in _auto_starts(seg, n_opts))
     else:  # adaptive: new drawing once the picture has moved far enough
         g = _gray_small(images)
         steps = torch.tensor([_region_diff(g[i], g[i - 1])
@@ -760,22 +1074,100 @@ def _pick_holds(t, starts, pick, sharp, cuts):
     return chosen
 
 
-def apply_cadence(frames, mode, pick, sensitivity=1.0):
+def _runs_str(starts, t):
+    """Hold-length histogram string for the AnimeCadence log line."""
+    bounds = list(starts) + [t]
+    runs = [b - a for a, b in zip(bounds[:-1], bounds[1:])]
+    hist = {}
+    for r in runs:
+        hist[r] = hist.get(r, 0) + 1
+    return ", ".join("%ds x%d" % (k, v) for k, v in sorted(hist.items()))
+
+
+def apply_cadence(frames, mode, pick, sensitivity=1.0, camera="hold",
+                  min_hold=2, max_hold=4, offset=0):
     frames = frames.float()
     t = frames.shape[0]
     if t < 2 or mode == "ones":
         return frames
+    try:
+        min_hold = max(1, min(8, int(round(float(min_hold)))))
+    except (TypeError, ValueError):
+        min_hold = 2
+    try:
+        max_hold = max(1, min(24, int(round(float(max_hold)))))
+    except (TypeError, ValueError):
+        max_hold = 4
+    max_hold = max(min_hold, max_hold)
+    try:
+        offset = max(0, min(3, int(round(float(offset)))))
+    except (TypeError, ValueError):
+        offset = 0
+
+    camera = str(camera or "hold")
+    if camera not in ("hold", "smooth", "follow"):
+        log.warning("H3-TED AnimeCadence: unknown camera mode %r; using hold.",
+                    camera)
+        camera = "hold"
     cuts = _detect_cuts(frames) if t > 2 else [False] * t
-    starts = _plan_holds(frames, mode, sensitivity=sensitivity, cuts=cuts)
+
+    est = None
+    cam_mod = None
+    if camera != "hold" and t > 2:
+        try:
+            from . import h3_cadence_camera as _cam
+            cam_mod = _cam
+            if not _cam.available():
+                log.warning(
+                    "H3-TED AnimeCadence: camera=%s needs OpenCV (cv2); "
+                    "using hold.", camera)
+                camera = "hold"
+                cam_mod = None
+            else:
+                est = _cam.estimate(frames, cuts=cuts)
+        except Exception as exc:
+            log.warning("H3-TED AnimeCadence: camera=%s estimation failed "
+                        "(%s); using hold.", camera, exc)
+            est = None
+            camera = "hold"
+            cam_mod = None
+
+    # For camera=follow, plan auto holds on camera-compensated motion so a pan
+    # alone does not count as a new drawing.
+    d = ([float(x) / 255.0 for x in est["residual"]]
+         if est is not None and camera == "follow" else None)
+    starts = _plan_holds(frames, mode, min_hold=min_hold, max_hold=max_hold,
+                         sensitivity=sensitivity, offset=offset, cuts=cuts,
+                         d=d)
     sharp = _sharpness(frames) if pick == "sharpest" else None
     chosen = _pick_holds(t, starts, pick, sharp, cuts)
-    out = frames.clone()
-    bounds = list(starts) + [t]
-    for (a, b), i in zip(zip(bounds[:-1], bounds[1:]), chosen):
-        out[a:b] = frames[i]
+
+    out = None
+    cam_stats = None
+    if est is not None and cam_mod is not None:
+        try:
+            moving = cam_mod.moving_frames(est)
+            out, cam_stats = cam_mod.apply_camera_with_stats(
+                frames, starts, chosen, est, camera, moving)
+        except Exception as exc:
+            log.warning("H3-TED AnimeCadence: camera=%s apply failed (%s); "
+                        "using hold.", camera, exc)
+            out = None
+            cam_stats = None
+    if out is None:
+        out = frames.clone()
+        bounds = list(starts) + [t]
+        for (a, b), i in zip(zip(bounds[:-1], bounds[1:]), chosen):
+            out[a:b] = frames[i]
+
+    extra = ""
+    if cam_stats is not None:
+        extra = " camera=%s (%s): pan-warped=%d, 3D/fallback 1s=%d." % (
+            camera, cam_stats.get("backend", "?"), cam_stats["pan_warped"],
+            cam_stats["zoom_or_fallback_1s"])
     log.info("H3-TED AnimeCadence: %d frames -> %d drawings "
-             "(%s, pick=%s, %d cut(s)).", t, len(starts), mode, pick,
-             sum(cuts))
+             "(%s, pick=%s, %d cut(s))%s holds: %s.", t, len(starts), mode,
+             pick, sum(cuts), extra, _runs_str(starts, t))
     return out
 
 
@@ -885,7 +1277,10 @@ def render(model, sampler, sigmas, noise, positive, latent, vae, audio_vae,
            desmear_enabled=False, desmear_model="",
            desmear_motion_mode="auto adaptive 4x (1x/2x/3x/4x)",
            desmear_steps=2, desmear_sharpen=0.0,
-           seamless_loop=False, loop_references="in step", loop_plays=1):
+           seamless_loop=False, loop_references="in step", loop_plays=1,
+           cadence_camera="hold", cadence_min_hold=2, cadence_max_hold=4,
+           cadence_offset=0, derope_match_exposure=True,
+           derope_restore_static=0.03):
     """Sample, decode and apply the enabled adapted passes.
 
     Returns ``(frames, audio)``; ``audio`` is None without an audio VAE.
@@ -1014,13 +1409,17 @@ def render(model, sampler, sigmas, noise, positive, latent, vae, audio_vae,
         frames = derope_render(
             model, positive, noise, sampler, sigmas, vae, final, frames,
             derope_threshold, derope_sigma, derope_steps, derope_feather,
-            on_step=_stage_cb(prog, cur, derope_units))
+            on_step=_stage_cb(prog, cur, derope_units),
+            match_exposure=derope_match_exposure,
+            restore_static=derope_restore_static)
         cur += derope_units
         prog.update(cur)
 
     if anime_cadence:
-        frames = apply_cadence(frames, cadence_mode, cadence_pick,
-                               cadence_sensitivity)
+        frames = apply_cadence(
+            frames, cadence_mode, cadence_pick, cadence_sensitivity,
+            camera=cadence_camera, min_hold=cadence_min_hold,
+            max_hold=cadence_max_hold, offset=cadence_offset)
 
     audio = None
     if audio_vae is not None:

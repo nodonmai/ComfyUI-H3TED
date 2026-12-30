@@ -514,6 +514,8 @@ const HELP_COPY = [
     ["Motion Context", "The teal lane below V2V is continuation, not path authoring: it pins the tail of a previous take as the opening of the next render. In its bar, + Clip picks the source (same as the + on the lane / clip); Pin Frames picks 5f Light, 22f Balanced (default) or 39f Max; Pin Audio picks Off (picture only) or Match Pin; Cut At sets how many seconds into the source to join (0 = its end, or use the Use End button) and can be dragged with the seam handle on the lane. Strength controls how hard the pinned tail is enforced (0.92 default regenerates it guided by the context). Latent Reuse and Anchor Brightness are the global ⚡ / ⚖ switches in the header's TWEAKS group. Read the hatched pinned-tail window + audio-tail bar and watch the seam marker point at output 0. For explicit camera/actor moves use prompt language, FRAMES waypoints / ✦ Motion Path, or a guide video with Motion Transfer."],
     ["LoRA Manager & TARA", "The bottom LoRA MANAGER applies a pinned Motion Transfer v2 row (only when its checkbox is on AND mode is not off) first, then user rows in order, on a cloned MODEL. No rows = model untouched. TARA-H3 is detected from the optional companion pack and skipped with a warning when missing or conflicting with V2V / Motion Context. The appended model output carries the patched model to external samplers."],
     ["Speed curve", "Right-click any clip on the timeline and choose ✦ Speed Curve… to open the visual editor (the old MOTION CLOCK panel is gone). Add points to the line, drag them, or type time and speed. 1.0x is stock; below 1.0 slows the action down (0.5 = half speed), above speeds it up. Speed ramps linearly between points and is held flat before the first / after the last. The output length stays fixed at the configured frame count. Picture and the generated soundtrack share the curve, so slow motion makes sound slower/lower and fast motion faster/higher (not a pitch-preserving stretch). Stored in the motion_scale / motion_curve widgets, so old workflows and ✎ raw text specs still work. Extreme speeds drift out of H3's training distribution; roughly 0.7-1.4x stays closest. Not available with seamless loop."],
+    ["Fast De-Rope", "FINISHING PASSES → Motion → De-rope Fast Motion cleans fast-motion smear: gated per shot from camera-removed optical flow, still shots next to cuts stay pass 1, hot frames are smeared only inside their own shot, then a short low-sigma redraw runs with pass-1 audio pinned and only the gated frames are spliced back with a cut-locked feathered edge. Presets Light/Balanced/High/Auto/Manual fill trigger, redraw strength, steps and edge blend. Match Exposure applies one gain per shot/channel so the redraw does not come back darker or flicker; Static Lock (default 0.03) keeps pass-1 pixels in regions that stay still across a whole shot (0 = redraw the whole frame inside a burst). Calm stretches between bursts stay pass 1. Internal render only; ignored while loop is on."],
+    ["Anime Cadence", "FINISHING PASSES → Motion → 🎞 Anime Cadence holds decoded drawings on twos/threes/fours, H3's token grid (h3_token_*), follows the clip's own cadence (auto picks 2s/3s per shot; auto_twos/auto_threes lock to one hold length per shot), or holds on a motion threshold (adaptive). Hold Frame picks the representative frame: sharpest keeps crisp line art, first keeps one-frame impact flashes, middle uses the slot center. camera: hold holds the whole frame (camera steps on 2s/3s); smooth keeps moving-camera frames on real 1s and holds only where the camera is still; follow holds the drawing but pans it along a pure 2D camera move on 1s, falling back to real 1s on 3D zooms / push-ins / strong parallax. smooth/follow need OpenCV and fall back to hold without it; flow uses cached RAFT-Small weights when present, otherwise Farneback. Hard cuts always split holds. Internal render only; ignored while loop is on. Advanced bounds (adaptive min/max hold, fixed-mode offset) are hidden widgets visible with ✎ raw text specs."],
     ["Queue & stop", "The RUN group sits on the second header row, to the left of TIMELINE SETUP, and holds ▶ Queue, 🧹 Free VRAM and the progress strip; ✕ Stop appears only while a task is queued or running. The strip shows the run's overall progress: internal rendering reports sampling steps, optional repair passes and decode into one monotonic bar, and ComfyUI progress_state is also used as a fallback. While a task is active, click the progress bar (or ✕ Stop) to cancel: a running render is interrupted and any pending queue items for this node are removed (other nodes' jobs are left alone); Auto Motion Mode also stops. Tasks queued from ComfyUI's own Queue button are matched by this node's id in the API prompt, so they can be stopped here too."],
     ["H3 prompt format", "Before tokenizing, the backend automatically formats all prompt information into MiniMax's official layout. Base mode (no reference images/videos/audio): optional fixed alignment line for a first/last frame (I2VA / FL2VA / L2VA; none for T2VA), a blank line, then integrated_multimodal_description → overall_soundscape → non_diegetic_music. Full-reference mode (any reference attached or reference sections present): subject_definitions → summary → retention_analysis → detailed_description → overall_soundscape → non_diegetic_music. Frame notes and timed prompt clips are inserted inside the description block before the audio fields; free-form prompts are wrapped and missing audio/meta fields get safe defaults. ⧉ Preview Prompt Plan shows the exact formatted prompt sent to the model plus the node plan for reference, with ✓ Format to H3 Specs to re-run/verify it."],
     ["Global Prompt helpers", "The GLOBAL PROMPT HELPERS row under the Global Prompt adds/toggles plain-sentence H3 guards: No Subtitles (dialogue stays audible voice only), No Text / Logos, Style Lock (keeps the visual style of <Picture 1> consistent - medium, line/edge treatment, rendering, palette, shading, character design and background - so it does not shift styles; edit the picture number if needed), Crisp Focus (no blur/smear), Smooth In-betweens, Continuity Lock, Weight & Momentum, Only Scripted Voices and Clean Finish (no beauty filter/plastic smoothing/over-sharpening). All wording is deliberately style-neutral: no 'photographed/realistic/hand-drawn/cartoon' bias. H3 has no separate negative-prompt field; MiniMax's own guides write exclusions as 'No ...' sentences at the end of the visual description block, before overall_soundscape / non_diegetic_music, and the helpers insert there. Click an active helper again to remove it; wording stays editable."],
@@ -546,6 +548,10 @@ const MIGRATE_DEFAULTS = {
     cadence_mode: "twos",
     cadence_pick: "sharpest",
     cadence_sensitivity: 1.0,
+    cadence_camera: "hold",
+    cadence_min_hold: 2,
+    cadence_max_hold: 4,
+    cadence_offset: 0,
     relay_hires: false,
     hires_scale: 1.5,
     hires_sigma: 0.6,
@@ -558,6 +564,8 @@ const MIGRATE_DEFAULTS = {
     derope_sigma: 0.45,
     derope_steps: 4,
     derope_feather: 3,
+    derope_match_exposure: true,
+    derope_restore_static: 0.03,
     // context windows (long clips)
     context_windows: false,
     context_length: 124,
@@ -12417,12 +12425,15 @@ function attachTimeline(node) {
         const cadToggle = mkPlusToggle("anime_cadence", "🎞 Anime Cadence",
             "After decoding, hold each drawing for 2-4 frames so the clip animates on twos/threes. Internal render only.");
         const cadMode = miniSelect("cadence_mode",
-            ["twos", "threes", "fours", "h3_token_twos", "h3_token_fours", "auto", "adaptive", "ones"],
-            "Cadence mode: fixed hold length, H3-token-aligned holds, follow the clip's existing cadence (auto), or hold until motion passes a threshold (adaptive).");
+            ["twos", "threes", "fours", "h3_token_twos", "h3_token_fours", "auto", "adaptive", "ones", "auto_twos", "auto_threes"],
+            "Cadence mode: fixed hold length, H3-token-aligned holds, follow the clip's existing cadence (auto: needs 3+ frames per shot, shorter shots stay on ones; auto_twos / auto_threes lock to only 2s or 3s per shot), or hold until motion passes a threshold (adaptive). Cuts always split holds.");
         plusSelects.push({ el: cadMode, widget: "cadence_mode", def: "twos" });
         const cadPick = miniSelect("cadence_pick", ["sharpest", "first", "middle"],
-            "Which source frame becomes the held drawing. sharpest keeps the crispest line art and skips smeared in-betweens.");
+            "Which source frame becomes the held drawing. sharpest keeps the crispest line art and skips smeared in-betweens; first keeps one-frame impact flashes.");
         plusSelects.push({ el: cadPick, widget: "cadence_pick", def: "sharpest" });
+        const cadCam = miniSelect("cadence_camera", ["hold", "smooth", "follow"],
+            "What happens while the camera moves. hold: hold the whole frame (camera steps on 2s/3s). smooth: moving-camera frames stay on real 1s, holds only where the camera is still. follow: hold the drawing but pan it with a pure 2D camera move every frame; 3D zooms / push-ins / strong parallax fall back to real 1s. smooth/follow need OpenCV and fall back to hold without it; follow uses camera-compensated motion for auto modes.");
+        plusSelects.push({ el: cadCam, widget: "cadence_camera", def: "hold" });
         const cadSens = mkPlusNum("cadence_sensitivity", 1.0, 0.1, 10.0, 2,
             "Adaptive mode only: higher starts a new drawing sooner.", 46);
         plusFields.push({ el: cadSens, widget: "cadence_sensitivity", def: 1.0, dec: 2 });
@@ -12439,8 +12450,13 @@ function attachTimeline(node) {
             "Redraw steps: number of sampler steps in the short redraw pass. More steps refine the redrawn frames more, at extra compute.", 40);
         plusFields.push({ el: drSteps, widget: "derope_steps", def: 4, dec: null });
         const drFeather = mkPlusNum("derope_feather", 3, 0, 24, null,
-            "Edge blend: how many frames on each side of a redrawn burst crossfade back into the original, so the splice does not pop.", 40);
+            "Edge blend: how many frames on each side of a redrawn burst crossfade back into the original, so the splice does not pop. Never crosses a hard cut.", 40);
         plusFields.push({ el: drFeather, widget: "derope_feather", def: 3, dec: null });
+        const drMatch = mkPlusCheck("derope_match_exposure", "Match Exposure",
+            "Match the redraw's exposure/colour to pass 1 with one gain per shot and colour channel (median ratio clamped 0.85-1.2), so a redrawn burst does not come back darker/brighter or flicker.", true);
+        const drStatic = mkPlusNum("derope_restore_static", 0.03, 0.0, 1.0, 3,
+            "Static lock: keep pass-1 pixels in regions that stay still across a whole shot (grey change below this per 16px cell; 0 = redraw the whole frame inside a burst). Prevents static backgrounds boiling in the redraw.", 54);
+        plusFields.push({ el: drStatic, widget: "derope_restore_static", def: 0.03, dec: 3 });
 
         const drPreset = el("select", {
             background: COL.input, color: COL.bright, border: `1px solid ${COL.border}`,
@@ -12480,6 +12496,7 @@ function attachTimeline(node) {
             plusLab("preset"), drPreset,
             plusLab("Motion Trigger"), drThr, plusLab("Redraw Strength"), drSig,
             plusLab("Redraw Steps"), drSteps, plusLab("Edge Blend"), drFeather,
+            drMatch, plusLab("Static Lock"), drStatic,
         ]);
         deropeToggle.extra = [drHintRow];
 
@@ -12594,7 +12611,7 @@ function attachTimeline(node) {
         plusWrap.append(
             plusSub("Motion"),
             mkPlusRow(cadToggle, [plusLab("mode"), cadMode, plusLab("Hold Frame"), cadPick,
-                plusLab("sensitivity"), cadSens]),
+                plusLab("camera"), cadCam, plusLab("sensitivity"), cadSens]),
             deropeRow, drHintRow, desmearRow,
             plusSub("Detail & resolution"),
             mkPlusRow(hiresToggle, [plusLab("upscale"), hrScale,
@@ -20942,7 +20959,8 @@ function attachTimeline(node) {
         "motion_context_continuous_decode", "lora_stack",
         "ref_video_scales", "ref_video_fps_mode",
         "v2v_prompt", "motion_transfer_prompt", "ref_video_mute",
-        "seamless_loop", "loop_plays", "loop_references"];
+        "seamless_loop", "loop_plays", "loop_references",
+        "cadence_camera", "cadence_min_hold", "cadence_max_hold", "cadence_offset"];
     // Every schema widget (same order as h3_studio.py define_schema). They are
     // all driven from the Timeline Editor, so hide them from the node front:
     // only the graph sockets above the editor, the two buttons and the summary
@@ -20963,9 +20981,11 @@ function attachTimeline(node) {
         "motion_context_anchor_brightness", "motion_context_strength",
         "motion_scale", "motion_curve", "sound_anchors",
         "anime_cadence", "cadence_mode", "cadence_pick", "cadence_sensitivity",
+        "cadence_camera", "cadence_min_hold", "cadence_max_hold", "cadence_offset",
         "relay_hires", "hires_scale", "hires_sigma", "hires_steps",
         "res_cascade", "cascade_split", "cascade_scale",
         "fast_derope", "derope_threshold", "derope_sigma", "derope_steps", "derope_feather",
+        "derope_match_exposure", "derope_restore_static",
         "res_multiplier", "context_windows", "context_length", "context_overlap",
         "context_fuse_method", "context_freenoise", "context_split_conds",
         "context_sequential_steps", "context_carry_frames",
