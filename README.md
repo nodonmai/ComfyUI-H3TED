@@ -68,6 +68,12 @@ I'm not a programmer, I vibecoded all of this. Adding pull requests is objective
 
 Node is provided as is.
 
+### To-do
+
+Write better Readme
+Add more features
+Fix bugs, etc.
+
 ## Credits
 
 **Original node and foundation**
