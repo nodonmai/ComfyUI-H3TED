@@ -107,6 +107,7 @@ Fix bugs, etc.
 - **TARA-H3** — [github.com/alisson-anjos/TARA-H3](https://github.com/alisson-anjos/TARA-H3 "github.com/alisson-anjos/TARA-H3") (GPL-3.0, separate pack;
   not bundled).
 - **MiniMax H3** — model and official prompt conventions by MiniMax.
+- **DeepSeek V4.1 Flash 1214** — all code and implementations and testing and jing jing.
 
 ---
 
